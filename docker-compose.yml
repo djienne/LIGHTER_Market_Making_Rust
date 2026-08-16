@@ -1,5 +1,55 @@
+# Default is the DRY RUN. `docker compose up -d` must never start a live trader:
+# this folder is brought up unattended by the fleet's start_all.bat, including
+# after a reboot, and a live default would place real orders with no one looking.
+#
+# Live trading is opt-in behind a profile:
+#     docker compose --profile live up -d
 services:
-  lighter-mm:
+  lighter-mm-dryrun:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lighter-mm-rust:local
+    container_name: lighter-mm-rust-dryrun
+    init: true
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+    # --dry-run runs the full hot path against live market data and sends no
+    # orders. No env_file: without credentials it could not authenticate to
+    # place one even if the flag were wrong.
+    # Args only - the Dockerfile's ENTRYPOINT is already the binary.
+    command:
+      - --symbol
+      - "${MARKET_SYMBOL:-BTC}"
+      - --config
+      - /app/config.json
+      - --dry-run
+
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 1g
+    network_mode: bridge
+
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./logs:/app/logs
+
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      TZ: UTC
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Real orders, real money. Only starts with `--profile live`, and deliberately
+  # keeps restart:"no" so a crash does not silently resurrect a live maker.
+  lighter-mm-live:
+    profiles: ["live"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -10,6 +60,9 @@ services:
     stop_grace_period: 45s
     restart: "no"
     user: "${LIGHTER_UID:-1000}:${LIGHTER_GID:-1000}"
+    # Unchanged from upstream: the deployed VPS keeps its .env at this path.
+    # Locally it simply will not resolve, which fails safe - set
+    # LIGHTER_ENV_FILE to run live from a workstation.
     env_file:
       - ${LIGHTER_ENV_FILE:-/home/ubuntu/lighter_MM/.env}
     environment:
