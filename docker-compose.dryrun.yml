@@ -1,0 +1,46 @@
+# Dry-run variant, kept separate from docker-compose.yml so the default file can
+# stay the live trader (as upstream ships it) while start_all.bat brings up only
+# this one. Referenced from folder_list.txt as:
+#     LIGHTER_Market_Making_Rust|docker-compose.dryrun.yml
+services:
+  lighter-mm-dryrun:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Same tag as docker-compose.yml on purpose: identical Dockerfile and
+    # context, so sharing it avoids building and storing the image twice.
+    image: lighter-mm-rust:local
+    container_name: lighter-mm-rust-dryrun
+    restart: unless-stopped
+    init: true
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+
+    # PAPER TRADING. --dry-run runs the full hot path against live market data
+    # but sends no orders. No env_file and no credentials are mounted, so it
+    # could not authenticate to place one even if the flag were wrong.
+    #
+    # The live maker is docker-compose.yml (default file), whose command is
+    # --live and which loads .env. Start that by hand, never from start_all.bat.
+    # Args only — the Dockerfile sets ENTRYPOINT to the binary, so naming it
+    # here again would run `lighter-mm lighter-mm ...`.
+    command: ["--symbol", "${LIGHTER_MM_SYMBOL:-BTC}", "--config", "/app/config.json", "--dry-run"]
+
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 1g
+    network_mode: bridge
+
+    volumes:
+      - ./logs:/app/logs
+      - ./config.json:/app/config.json:ro
+
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - TZ=UTC
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
