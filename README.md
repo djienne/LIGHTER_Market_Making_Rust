@@ -1,8 +1,8 @@
 # lighter_MM_RUST
 
-A high-performance **Rust** version of the Python
-[`LIGHTER_Market_Making`](https://github.com/djienne/LIGHTER_Market_Making) bot for the Lighter
-(zkLighter) perpetuals exchange. It keeps the same market-making model while moving the live hot
+A high-performance **Rust** version of a Python market-making bot for the Lighter (zkLighter)
+perpetuals exchange, with a **paper grid** that tests many settings at once on the real order flow
+([below](#paper-grid-many-settings-at-once)). It keeps the same market-making model while moving the live hot
 path to native Rust, so it uses substantially less CPU and RAM than the Python version. The port
 uses a clean **hot-path / cold-path** split and Rust-specific optimizations (lock-free cache-aligned
 atomics, Welford ring buffers, single-writer hot path, freshest-wins mailbox, FFI signing off the
@@ -47,7 +47,9 @@ single-slot `watch` mailbox. All I/O (signing, sending, account, reconcile) is o
 | `lighter/signer.rs` | FFI into the official native signer `.so` (`libloading`) | ✅ verified byte-parity to Python |
 | `lighter/{rest,nonce,ws,tx_ws,auth,messages}.rs` | REST, optimistic nonce, WS subscribe, tx WebSocket, auth token, payloads | ✅ |
 | `strategy/{rolling,vol_obi,quotes}.rs` | Welford rolling stats, vol/OBI engine, quote ladder | ✅ vol/OBI verified to 1e-17 vs Cython |
-| `book/local_book.rs` | CBookSide-equivalent sorted book | ✅ |
+| `strategy/quoter.rs` | the whole quoting decision, shared by the live bot and the paper grid | ✅ |
+| `book/{local_book,feed}.rs` | CBookSide-equivalent sorted book; sequence checks and signal sampling | ✅ |
+| `sim/{exchange,grid,validate}.rs` | simulated exchange, paper grid, fill model check on real orders | ✅ |
 | `binance/{obi,depth_client,book_ticker}.rs` | Binance OBI alpha + BBO feeds | ✅ |
 | `shared.rs` | lock-free `SharedAlpha`/`SharedBbo`/`SharedPosition`/`Derived` | ✅ |
 | `exec/{rate_limit,order_manager,collect,signing,paced_send}.rs` | rate limiter, order lifecycle, op collection, sign bridge, sender | ✅ |
@@ -61,13 +63,17 @@ single-slot `watch` mailbox. All I/O (signing, sending, account, reconcile) is o
 
 ```bash
 cargo build --release            # optimized (LTO, panic=unwind for clean cancel-all on task panic)
-cargo test                       # 118 unit tests incl. parity, feed-sync, and order-management tests
+cargo test                       # unit tests incl. parity, feed-sync, order management and simulated fills
 
 # Verify the native signer FFI matches the Python SDK (offline, no orders):
 cargo run --bin test_sign -- /home/ubuntu/lighter_MM/.env
 
 # Parity of the vol/OBI engine vs the live Cython engine:
 cargo run --bin test_obi_parity        # compare to: python3 /home/ubuntu/lighter_MM/_obi_parity_ref.py
+
+# PAPER GRID — many settings at once, simulated fills on the live order flow, no credentials:
+RUST_LOG=info cargo run --release -- --symbol BTC --grid grid_config.json
+python check_grid_results.py
 
 # DRY-RUN mode — full hot path against LIVE market data, NO orders sent (safe):
 RUST_LOG=info cargo run --release -- --symbol BTC --dry-run
@@ -82,21 +88,24 @@ The native signer binaries live in `signers/` (copied from the Python SDK).
 
 ### Docker
 
-The compose service defaults to LIVE trading. It uses credentials from
-`/home/ubuntu/lighter_MM/.env` by default, starts live infrastructure immediately, runs startup
-cancel-all/flat-book verification, then keeps normal order placement gated by
-`trading.vol_obi.warmup_seconds` from `config.json` (`600` seconds in the checked-in config).
+`docker compose up -d` starts the **paper grid** and nothing else. Live trading is a separate service
+behind a profile, so it never starts by accident:
 
 ```bash
 mkdir -p logs
 docker compose build
-docker compose up -d
+docker compose up -d                          # paper grid
+docker compose --profile live up -d lighter-mm-live   # REAL orders
 ```
+
+The live service reads credentials from `/home/ubuntu/lighter_MM/.env` by default, runs a startup
+cancel-all with verification, then waits `trading.vol_obi.warmup_seconds` (`600` seconds in the
+checked-in config) before its first normal quote.
 
 To use a different credentials file, set `LIGHTER_ENV_FILE`:
 
 ```bash
-LIGHTER_ENV_FILE=/path/to/.env docker compose up -d
+LIGHTER_ENV_FILE=/path/to/.env docker compose --profile live up -d lighter-mm-live
 ```
 
 Set `LIGHTER_UID` and `LIGHTER_GID` if the host `logs/` directory should be written by a user other
@@ -116,6 +125,78 @@ set -a
 set +a
 RUST_LOG=info ./target/release/lighter-mm --symbol BTC --live > "logs/live_$(date -u +%Y%m%d_%H%M%S).log" 2>&1
 ```
+
+## Paper grid: many settings at once
+
+`--grid grid_config.json` runs one paper account per combination of settings, all on the same market
+data, plus reference accounts with the unchanged `config.json`. Everything not listed in the grid
+comes from `config.json`. It cannot trade: it never loads the signer or an order connection.
+
+**The same bot.** Each account runs the live code for the quoting decision (`strategy/quoter.rs`), order
+slots, rate limiter, post-fill hold, warm-up and 3-second order check. A test pins 790 live order
+operations, so the shared code cannot drift.
+
+**The delay of the server you will trade from, not of this one.** Everything runs on the exchange's own
+timestamps: a message counts as seen `market_feed_ms` after Lighter sent it, and an order acts
+`order_latency_ms` after the decision. Where the grid itself runs does not matter, and a stall here
+changes nothing. The delay is part of the grid:
+
+| `order_latency_ms` | Stands for |
+|---|---|
+| 12 | a server in Tokyo, half of the orders are faster |
+| 30 | in between |
+| 70 | a server in Tokyo, 1 order in 10 is slower |
+| 250 | a server on another continent |
+
+The Tokyo values are measured: 97 real orders sent from a Tokyo server in November and December 2026, from the
+decision to the match (p25 10 ms, p50 12.5 ms, p75 20 ms, p90 69 ms, slowest 471 ms). They were taker orders
+of a Standard account, whose fixed 300 ms delay is subtracted; the Advanced account has none for post-only
+orders and changes. Each paper account uses one fixed delay, without jitter. Slow orders come when the
+market is busy, which a random draw would miss; read the 12 and 70 ms rows as the two ends.
+
+The feeds were timed there on 2026-12-23: 5.1 ms round trip to Lighter, 2.2 ms to Binance. Time round
+trips, not `arrival - timestamp`: a server's clock can be tens of ms off while reporting itself synchronised.
+
+**Fills come from real trades.** Every public trade has a price, a size and an exact time.
+
+- An order joins the back of the size shown at its price. Trades there use up the queue first, then
+  fill it, partly if needed. A trade at a worse price means the order was passed, so it fills. One trade
+  never fills an account for more than its size.
+- Orders can still fill while their cancel is on its way. Changing an order sends it to the back.
+- A post-only order that would cross on arrival is cancelled, and the bot notices only at its next check.
+- Changing an order that has just filled gets the whole batch refused, as in live.
+- The volume quota is counted: 1,000 to start, 1 per create or change, 1 earned per $2 traded.
+- Fees (`maker_fee_rate`, 0.4 bps for the Advanced account) and hourly funding are charged.
+- 10 s without market data pulls all orders and pauses the account, like the live safety switch.
+
+**The one free assumption** is where cancelled orders stood in the queue: ahead of ours or behind. Trades
+explain under 1% of the size that leaves the book, so this decides how fast an order moves up.
+`cancel_weight` sets it (0 = all behind us, 1 = spread evenly), and it is measured, not guessed:
+
+```bash
+python scripts/record_tape.py tape.jsonl.gz 60
+zcat tape.jsonl.gz | lighter-mm --validate-fills
+```
+
+The check follows real resting orders within about 2 bps of the price from one snapshot to the next (10 s), gives
+the model the same place in the queue, and compares. One hour of BTC on 2026-12-23 (30,433 trades):
+
+| Place in the queue | Real orders that traded | Model also filled | Did not trade, model filled | Filled volume, model / real | Queue left, model / real: weight 0 | weight 1 |
+|---|---|---|---|---|---|---|
+| front half | 777 | 94% | 0.1% | 0.90 | 1.04 | 0.35 |
+| back half | 59 | 90% | 0.1% | 0.89 | 1.03 | 0.58 |
+| last (where ours start) | 189 | 82% | 0.6% | 0.87 | 1.03 | 0.67 |
+
+So cancelled orders stood almost entirely behind (weight 0), and the model fills slightly less than reality.
+It says nothing about orders further from the price than 2 bps. Orders whose owner moved them are left out.
+
+**Not simulated:** random rejections, liquidation, delay jitter, margin held by resting orders, and our own
+effect on the market. Only a small live run can confirm the PnL itself.
+
+Results are in `logs/grid/`: `state_BTC.json` (all accounts, resumed after a restart), and per day
+`fills_BTC_*.csv` and `equity_BTC_*.csv`, compressed after the day ends and capped at 500 MB.
+A new `capital` or `maker_fee_rate` needs a new `--grid-dir`. `check_grid_results.py` shows the best settings
+per delay, where the PnL comes from, and, after 25 hours, whether the best is more than luck. `--tape` replays a recording from stdin instead of the live market.
 
 ## Live PnL tracking
 
@@ -185,6 +266,4 @@ to the Binance BBO); when both feeds are stale the summary carries the last valu
   `min_warmup_samples × step_ns` of wall time.
 - Before the next live run: verify `SignUpdateLeverage` FFI arity against the Linux signer `.so`
   (`cargo run --bin test_sign` now signs an update-leverage tx offline).
-- A fill-simulating backtest engine (the Python `dry_run.py`) is not ported (use the Python one for
-  backtests; the Rust bot targets live/dry-run-against-live-data).
 - A hot-path latency benchmark is pending.

@@ -1,0 +1,15 @@
+{
+    "capital": 1000,
+    "maker_fee_rate": 0.00004,
+    "order_latency_ms": [12, 30, 70, 250],
+    "market_feed_ms": 3,
+    "account_feed_ms": 5,
+    "binance_feed_ms": 2,
+    "cancel_weight": 0.0,
+    "reference_cancel_weights": [0.0, 1.0],
+    "parameters": {
+        "vol_to_half_spread": [6, 10, 15, 21, 30, 42, 60, 80],
+        "skew": [0.1, 0.5, 1.5, 3.0, 5.0],
+        "c1_ticks": [5, 10, 20, 40, 80, 120, 160, 250, 350, 500, 600, 800, 1000]
+    }
+}

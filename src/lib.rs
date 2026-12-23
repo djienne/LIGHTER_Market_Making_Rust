@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod orchestrator;
 pub mod risk;
 pub mod shared;
+pub mod sim;
 pub mod strategy;
 pub mod types;
 pub mod util;

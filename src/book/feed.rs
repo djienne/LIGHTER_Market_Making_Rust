@@ -63,10 +63,10 @@ impl MarketFeed {
     }
 
     /// Same-market BBO, kept for the book-sanity cross-check.
-    pub fn on_ticker(&mut self, msg: &TickerMsg) {
+    pub fn on_ticker(&mut self, msg: &TickerMsg, now: Instant) {
         if let (Some(b), Some(a)) = (msg.best_bid(), msg.best_ask()) {
             if b > 0.0 && a > b {
-                self.ticker_bbo = Some((b, a, Instant::now()));
+                self.ticker_bbo = Some((b, a, now));
             }
         }
     }
@@ -155,12 +155,12 @@ impl MarketFeed {
     /// True when the local book mid has diverged from the (fresh) ticker mid beyond the
     /// configured threshold for several consecutive ticks — a symptom of a corrupted book
     /// that nonce checking cannot catch (e.g. a bad snapshot). Requests a fresh snapshot.
-    pub fn diverged(&mut self, mid: f64) -> bool {
+    pub fn diverged(&mut self, mid: f64, now: Instant) -> bool {
         let Some((b, a, at)) = self.ticker_bbo else {
             return false;
         };
         let tmid = (b + a) * 0.5;
-        if self.sanity_bps <= 0.0 || at.elapsed() > SANITY_TICKER_FRESH || tmid <= 0.0 {
+        if self.sanity_bps <= 0.0 || now.saturating_duration_since(at) > SANITY_TICKER_FRESH || tmid <= 0.0 {
             return false;
         }
         let dev_bps = ((mid - tmid).abs() / tmid) * 10_000.0;

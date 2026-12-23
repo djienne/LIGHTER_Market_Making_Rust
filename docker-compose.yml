@@ -1,4 +1,4 @@
-# Default is the DRY RUN. `docker compose up -d` must never start a live trader:
+# Default is the PAPER GRID. `docker compose up -d` must never start a live trader:
 # this folder is brought up unattended by the fleet's start_all.bat, including
 # after a reboot, and a live default would place real orders with no one looking.
 #
@@ -10,22 +10,22 @@ services:
       context: .
       dockerfile: Dockerfile
     image: lighter-mm-rust:local
-    container_name: lighter-mm-rust-dryrun
+    container_name: lighter-mm-dryrun
     init: true
     stop_signal: SIGINT
-    stop_grace_period: 30s
+    stop_grace_period: 60s
     restart: unless-stopped
 
-    # --dry-run runs the full hot path against live market data and sends no
-    # orders. No env_file: without credentials it could not authenticate to
-    # place one even if the flag were wrong.
+    # Paper trading only: this mode never loads the signer or an order
+    # connection. No env_file either, so there are no credentials to misuse.
     # Args only - the Dockerfile's ENTRYPOINT is already the binary.
     command:
       - --symbol
       - "${MARKET_SYMBOL:-BTC}"
       - --config
       - /app/config.json
-      - --dry-run
+      - --grid
+      - /app/grid_config.json
 
     cpus: 1.0
     mem_limit: 1g
@@ -34,6 +34,7 @@ services:
 
     volumes:
       - ./config.json:/app/config.json:ro
+      - ./grid_config.json:/app/grid_config.json:ro
       - ./logs:/app/logs
 
     environment:
@@ -76,3 +77,8 @@ services:
       - --config
       - /app/config.json
       - --live
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1054,7 +1054,7 @@ fn pin_current_thread(core: usize) {
 }
 
 /// Wait for SIGINT or SIGTERM (so service stop also triggers the clean shutdown path).
-async fn wait_for_shutdown() {
+pub(crate) async fn wait_for_shutdown() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -1256,7 +1256,7 @@ impl HotTask {
             }
         } else if mtype.contains("ticker") {
             if let Ok(msg) = serde_json::from_str::<TickerMsg>(raw) {
-                self.feed.on_ticker(&msg);
+                self.feed.on_ticker(&msg, Instant::now());
             }
         }
     }
@@ -1278,7 +1278,7 @@ impl HotTask {
 
         // Hot signal update.
         if let Some(mid) = self.feed.book.mid() {
-            if self.feed.diverged(mid) {
+            if self.feed.diverged(mid, Instant::now()) {
                 let _ = self.ops_tx.send(Vec::new());
                 return;
             }

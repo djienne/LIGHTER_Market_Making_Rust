@@ -64,6 +64,16 @@ impl BookSide {
         }
     }
 
+    /// Size shown at exactly `price` (0 when the level is absent).
+    pub fn size_at(&self, price: f64) -> f64 {
+        let i = self.bisect_left(price);
+        if self.prices.get(i) == Some(&price) {
+            self.sizes[i]
+        } else {
+            0.0
+        }
+    }
+
     /// Lowest price level (front).
     #[inline]
     pub fn lowest(&self) -> Option<(f64, f64)> {

@@ -25,7 +25,7 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin lighter \
 
 COPY --from=builder /app/target/release/lighter-mm /usr/local/bin/lighter-mm
 COPY --from=builder --chown=lighter:lighter /app/signers ./signers
-COPY --chown=lighter:lighter config.json ./config.json
+COPY --chown=lighter:lighter config.json grid_config.json ./
 
 USER lighter
 

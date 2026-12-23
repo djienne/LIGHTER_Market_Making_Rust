@@ -1,14 +1,18 @@
 //! lighter-mm entry point.
 //!
 //! Usage:
-//!   lighter-mm [--symbol BTC] [--config config.json] [--dry-run|--live]
+//!   lighter-mm [--symbol BTC] [--config config.json] [--dry-run|--live|--grid grid_config.json]
+//!
+//! `--grid` paper-trades many settings at once with simulated fills (see `sim`); `--tape` feeds it
+//! a recording from stdin instead of the live market. `--validate-fills` checks the fill model
+//! against the real orders in such a recording.
 //!
 //! `--dry-run` (default) runs the full hot path against live market data WITHOUT sending
 //! any orders — the safe way to verify the pipeline. `--live` enables real trading
 //! (requires credentials in .env and is intentionally gated). `--shadow` is a deprecated
 //! alias for `--dry-run`.
 
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use lighter_mm::config::{Config, Credentials};
 use lighter_mm::orchestrator::{App, Mode};
 use std::path::PathBuf;
@@ -39,6 +43,10 @@ async fn main() -> Result<()> {
     let mut config_path = PathBuf::from("config.json");
     let mut mode = Mode::DryRun;
 
+    let mut grid: Option<PathBuf> = None;
+    let mut grid_dir = PathBuf::from("logs/grid");
+    let mut from_tape = false;
+
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -54,6 +62,10 @@ async fn main() -> Result<()> {
                 mode = Mode::DryRun;
             }
             "--live" => mode = Mode::Live,
+            "--grid" => grid = Some(args.next().context("--grid needs a file")?.into()),
+            "--grid-dir" => grid_dir = args.next().context("--grid-dir needs a folder")?.into(),
+            "--tape" => from_tape = true,
+            "--validate-fills" => return lighter_mm::sim::validate::run(std::io::stdin().lock()),
             other => tracing::warn!("ignoring unknown arg: {other}"),
         }
     }
@@ -74,6 +86,13 @@ async fn main() -> Result<()> {
             serde_json::from_str("{}").unwrap()
         }
     };
+    if let Some(grid) = grid {
+        ensure!(mode == Mode::DryRun, "--grid and --live cannot be combined");
+        // The same checks as live: the grid must run a config the live bot would accept.
+        config.validate_live()?;
+        let symbol = symbol.unwrap_or_else(|| "BTC".into());
+        return lighter_mm::sim::grid::run(config, symbol, &grid, grid_dir, from_tape).await;
+    }
     if mode == Mode::Live {
         config.validate_live()?;
     }

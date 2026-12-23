@@ -6,6 +6,14 @@ use crate::book::local_book::LocalBook;
 use crate::shared::SharedAlpha;
 use crate::strategy::rolling::RollingStats;
 use std::sync::Arc;
+use tokio::sync::mpsc;
+
+/// One published alpha with the exchange time of the book behind it, for the simulator.
+pub struct AlphaTick {
+    pub event_ms: Option<i64>,
+    /// `None`: the feed was reset, earlier values no longer count.
+    pub alpha: Option<f64>,
+}
 
 pub struct BinanceObi {
     book: LocalBook,
@@ -14,6 +22,7 @@ pub struct BinanceObi {
     last_update_id: i64,
     prev_u: i64,
     shared: Arc<SharedAlpha>,
+    pub tap: Option<mpsc::UnboundedSender<AlphaTick>>,
 }
 
 impl BinanceObi {
@@ -25,6 +34,7 @@ impl BinanceObi {
             last_update_id: 0,
             prev_u: 0,
             shared,
+            tap: None,
         }
     }
 
@@ -36,6 +46,13 @@ impl BinanceObi {
         // Also clear the published alpha so a stale OBI value cannot leak across a reconnect /
         // re-snapshot (Python `BinanceDiffDepthClient._reset` calls `SharedAlpha.reset`).
         self.shared.reset();
+        self.publish(None, None);
+    }
+
+    fn publish(&self, event_ms: Option<i64>, alpha: Option<f64>) {
+        if let Some(tap) = &self.tap {
+            let _ = tap.send(AlphaTick { event_ms, alpha });
+        }
     }
 
     pub fn last_update_id(&self) -> i64 {
@@ -59,7 +76,7 @@ impl BinanceObi {
 
     /// Compute imbalance z-score on the current book and publish to SharedAlpha.
     /// Mirrors `_update_alpha`: skips when one-sided / crossed / non-finite mid.
-    pub fn update_alpha(&mut self) {
+    pub fn update_alpha(&mut self, event_ms: Option<i64>) {
         let (best_bid, best_ask) = match (self.book.best_bid(), self.book.best_ask()) {
             (Some(b), Some(a)) => (b, a),
             _ => return,
@@ -74,6 +91,7 @@ impl BinanceObi {
         self.imb_stats.push(imbalance);
         let alpha = self.imb_stats.zscore(imbalance);
         self.shared.update(alpha);
+        self.publish(event_ms, Some(alpha));
     }
 }
 
@@ -89,7 +107,7 @@ mod tests {
         // vary imbalance across updates so std > 0 and zscore is meaningful
         for i in 0..5 {
             obi.apply_diff(&[(100.0, 2.0 + i as f64)], &[(101.0, 1.0)], 11 + i);
-            obi.update_alpha();
+            obi.update_alpha(None);
         }
         assert!(shared.warmed_up());
         // alpha is finite

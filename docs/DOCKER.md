@@ -1,24 +1,37 @@
 # Docker Operations
 
-This project has two Docker run modes with different safety behavior. The default compose service is
-LIVE trading.
+The default compose service is the **paper grid**: simulated fills, no credentials, no orders (see the
+README). Live trading is a separate service behind the `live` profile.
+
+## Paper Grid
+
+```bash
+mkdir -p logs
+docker compose build
+docker compose up -d
+docker compose logs -f lighter-mm-dryrun
+python check_grid_results.py
+```
+
+It logs one `GRID` line a minute, saves its state every minute, and resumes every account after a
+restart. Accounts whose settings leave `grid_config.json` stay in the state file, marked inactive.
 
 ## Live Trading Run
 
-`docker compose up -d` starts real trading. It uses credentials from
+`docker compose --profile live up -d lighter-mm-live` starts real trading. It uses credentials from
 `/home/ubuntu/lighter_MM/.env` by default and can place real orders after startup checks and warmup
 complete.
 
 ```bash
 mkdir -p logs
 docker compose build
-docker compose up -d
+docker compose --profile live up -d lighter-mm-live
 ```
 
 To use a different credentials file:
 
 ```bash
-LIGHTER_ENV_FILE=/path/to/.env docker compose up -d
+LIGHTER_ENV_FILE=/path/to/.env docker compose --profile live up -d lighter-mm-live
 ```
 
 Live startup behavior:
@@ -50,7 +63,7 @@ To validate market-data connectivity and quote calculation without submitting ex
 the binary's `--dry-run` mode explicitly. Logs show this as `mode=DryRun`.
 
 ```bash
-docker compose run --rm --no-deps lighter-mm --symbol BTC --config /app/config.json --dry-run
+docker compose run --rm --no-deps lighter-mm-dryrun --symbol BTC --config /app/config.json --dry-run
 ```
 
 ## Stop And Verify
@@ -58,7 +71,7 @@ docker compose run --rm --no-deps lighter-mm --symbol BTC --config /app/config.j
 Stop the compose-managed live container with:
 
 ```bash
-docker compose stop lighter-mm
+docker compose --profile live stop lighter-mm-live
 ```
 
 For live runs, confirm the logs contain clean shutdown evidence:

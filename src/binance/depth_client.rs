@@ -14,7 +14,7 @@
 //!     and validate the first live event. (The old code errored here, which flapped the
 //!     connection forever on quiet symbols and permanently starved the OBI alpha.)
 
-use crate::binance::obi::BinanceObi;
+use crate::binance::obi::{AlphaTick, BinanceObi};
 use crate::shared::SharedAlpha;
 use crate::util::{next_reconnect_backoff, reconnect_delay_after_session};
 use anyhow::{anyhow, Context, Result};
@@ -123,6 +123,11 @@ impl BinanceDepthClient {
             reconnect_base: 5.0,
             reconnect_max: 60.0,
         }
+    }
+
+    /// Also send every published alpha, with its exchange time, to the simulator.
+    pub fn tap(&mut self, tx: tokio::sync::mpsc::UnboundedSender<AlphaTick>) {
+        self.obi.tap = Some(tx);
     }
 
     fn ws_url(&self) -> String {
@@ -303,11 +308,11 @@ impl BinanceDepthClient {
                         synced = true;
                         resync_attempts = 0;
                         tracing::info!("binance depth synced on live event");
-                        self.obi.update_alpha();
+                        self.obi.update_alpha(event.get("E").and_then(Value::as_i64));
                     }
                     EventAction::Apply => {
                         self.apply_event(&event);
-                        self.obi.update_alpha();
+                        self.obi.update_alpha(event.get("E").and_then(Value::as_i64));
                     }
                     EventAction::Resync => {
                         resync_attempts += 1;
