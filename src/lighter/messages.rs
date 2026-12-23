@@ -165,6 +165,12 @@ pub struct OrderBookMsg {
     pub nonce: Option<i64>,
     #[serde(default)]
     pub begin_nonce: Option<i64>,
+    /// When the exchange sent this message (ms).
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+    /// Matching-engine time of the last change it contains (us).
+    #[serde(default)]
+    pub last_updated_at: Option<i64>,
     pub order_book: OrderBookPayload,
 }
 
@@ -195,21 +201,25 @@ pub struct TickerMsg {
     pub msg_type: String,
     #[serde(default)]
     pub ticker: HashMap<String, serde_json::Value>,
+    /// When the exchange sent this message (ms).
+    #[serde(default)]
+    pub timestamp: Option<i64>,
 }
 
 impl TickerMsg {
     fn field(&self, k: &str) -> Option<f64> {
         self.ticker.get(k).and_then(|v| match v {
+            serde_json::Value::Object(side) => fast_float::parse(side.get("price")?.as_str()?).ok(),
             serde_json::Value::String(s) => fast_float::parse(s).ok(),
             serde_json::Value::Number(n) => n.as_f64(),
             _ => None,
         })
     }
     pub fn best_bid(&self) -> Option<f64> {
-        self.field("best_bid").or_else(|| self.field("bid"))
+        self.field("b").or_else(|| self.field("best_bid")).or_else(|| self.field("bid"))
     }
     pub fn best_ask(&self) -> Option<f64> {
-        self.field("best_ask").or_else(|| self.field("ask"))
+        self.field("a").or_else(|| self.field("best_ask")).or_else(|| self.field("ask"))
     }
 }
 
@@ -383,6 +393,18 @@ impl StatsPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticker_prices_are_read_from_the_nested_sides() {
+        // Captured 2026-12-23. The parser looked for `best_bid`/`bid`, found nothing, and the
+        // book-against-ticker safety check never ran.
+        let raw = r#"{"channel":"ticker:1","nonce":32562562572,"ticker":{"s":"BTC",
+            "a":{"price":"47380.7","size":"0.16237"},"b":{"price":"47378.0","size":"0.00024"},
+            "last_updated_at":1798029993486180},"timestamp":1798029993490,"type":"update/ticker"}"#;
+        let msg: TickerMsg = serde_json::from_str(raw).unwrap();
+        assert_eq!((msg.best_bid(), msg.best_ask()), (Some(47378.0), Some(47380.7)));
+        assert_eq!(msg.timestamp, Some(1798029993490));
+    }
 
     #[test]
     fn parse_orderbook_snapshot() {
