@@ -13,6 +13,7 @@
 //! window contents are cadence-sampled.
 
 use crate::book::local_book::BookSide;
+use crate::config::VolObiCfg;
 use crate::strategy::rolling::RollingStats;
 use crate::util::clamp;
 
@@ -48,6 +49,44 @@ impl Default for VolObiConfig {
     }
 }
 
+impl From<&VolObiCfg> for VolObiConfig {
+    fn from(c: &VolObiCfg) -> Self {
+        Self {
+            window_steps: c.window_steps,
+            step_ns: c.step_ns,
+            vol_to_half_spread: c.vol_to_half_spread,
+            min_half_spread_bps: c.min_half_spread_bps,
+            c1_ticks: c.c1_ticks,
+            c1: 0.0,
+            skew: c.skew,
+            looking_depth: c.looking_depth,
+            min_warmup_samples: c.min_warmup_samples,
+        }
+    }
+}
+
+/// How one account turns the shared market signal into a quote. Everything else in the
+/// calculator is the same for every account, so a grid needs one calculator and many of these.
+#[derive(Debug, Clone, Copy)]
+pub struct QuoteParams {
+    pub vol_to_half_spread: f64,
+    pub min_half_spread_bps: f64,
+    /// Fair-price shift in dollars per unit of alpha.
+    pub c1: f64,
+    pub skew: f64,
+}
+
+impl QuoteParams {
+    pub fn from_config(c: &VolObiCfg, tick_size: f64) -> Self {
+        Self {
+            vol_to_half_spread: c.vol_to_half_spread,
+            min_half_spread_bps: c.min_half_spread_bps,
+            c1: c.c1_ticks * tick_size,
+            skew: c.skew,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct VolObiCalculator {
     mid_stats: RollingStats,
@@ -68,10 +107,7 @@ pub struct VolObiCalculator {
     /// Timestamp (ns) of the last accepted sample; 0 = none yet.
     last_sample_ns: i64,
     vol_scale: f64,
-    vol_to_half_spread: f64,
-    min_half_spread_bps: f64,
-    c1: f64,
-    skew: f64,
+    params: QuoteParams,
     looking_depth: f64,
     min_warmup_samples: i64,
     max_position_dollar: f64,
@@ -101,10 +137,12 @@ impl VolObiCalculator {
             step_ns: cfg.step_ns.max(1),
             last_sample_ns: 0,
             vol_scale: (1_000_000_000.0 / cfg.step_ns as f64).sqrt(),
-            vol_to_half_spread: cfg.vol_to_half_spread,
-            min_half_spread_bps: cfg.min_half_spread_bps,
-            c1,
-            skew: cfg.skew,
+            params: QuoteParams {
+                vol_to_half_spread: cfg.vol_to_half_spread,
+                min_half_spread_bps: cfg.min_half_spread_bps,
+                c1,
+                skew: cfg.skew,
+            },
             looking_depth: cfg.looking_depth,
             min_warmup_samples: cfg.min_warmup_samples,
             max_position_dollar,
@@ -161,24 +199,35 @@ impl VolObiCalculator {
     /// Trading loop. Returns (bid, ask) in dollars, or None if not warmed / crossed.
     /// Mirrors `quote`.
     pub fn quote(&self, mid_price: f64, position_size: f64) -> Option<(f64, f64)> {
+        self.quote_with(&self.params, self.max_position_dollar, mid_price, position_size)
+    }
+
+    /// `quote` for any account's parameters and position limit.
+    pub fn quote_with(
+        &self,
+        p: &QuoteParams,
+        max_position_dollar: f64,
+        mid_price: f64,
+        position_size: f64,
+    ) -> Option<(f64, f64)> {
         if !self.warmed_up {
             return None;
         }
         let tick = self.tick_size;
 
-        let half_spread_price = self.volatility * self.vol_to_half_spread;
+        let half_spread_price = self.volatility * p.vol_to_half_spread;
         let half_spread_tick = half_spread_price / tick;
 
-        let fair_price = mid_price + self.c1 * self.alpha;
+        let fair_price = mid_price + p.c1 * self.alpha;
 
-        let norm_pos = if self.max_position_dollar > 0.0 {
-            clamp((position_size * mid_price) / self.max_position_dollar, -1.0, 1.0)
+        let norm_pos = if max_position_dollar > 0.0 {
+            clamp((position_size * mid_price) / max_position_dollar, -1.0, 1.0)
         } else {
             0.0
         };
 
-        let mut bid_depth_tick = half_spread_tick * (1.0 + self.skew * norm_pos);
-        let mut ask_depth_tick = half_spread_tick * (1.0 - self.skew * norm_pos);
+        let mut bid_depth_tick = half_spread_tick * (1.0 + p.skew * norm_pos);
+        let mut ask_depth_tick = half_spread_tick * (1.0 - p.skew * norm_pos);
         if bid_depth_tick < 0.0 {
             bid_depth_tick = 0.0;
         }
@@ -190,12 +239,12 @@ impl VolObiCalculator {
         let mut raw_ask = fair_price + ask_depth_tick * tick;
 
         // min spread floor in bps
-        if self.min_half_spread_bps > 0.0 {
-            let min_bid = mid_price * (1.0 - self.min_half_spread_bps / 10_000.0);
+        if p.min_half_spread_bps > 0.0 {
+            let min_bid = mid_price * (1.0 - p.min_half_spread_bps / 10_000.0);
             if raw_bid > min_bid {
                 raw_bid = min_bid;
             }
-            let min_ask = mid_price * (1.0 + self.min_half_spread_bps / 10_000.0);
+            let min_ask = mid_price * (1.0 + p.min_half_spread_bps / 10_000.0);
             if raw_ask < min_ask {
                 raw_ask = min_ask;
             }

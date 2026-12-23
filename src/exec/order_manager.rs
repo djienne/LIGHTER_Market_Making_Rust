@@ -33,13 +33,13 @@ pub struct OrderSlot {
 }
 
 impl OrderSlot {
-    fn idle() -> Self {
+    fn idle(now: Instant) -> Self {
         Self {
             status: SideStatus::Idle,
             order_id: None,
             price: None,
             size: None,
-            updated_at: Instant::now(),
+            updated_at: now,
             miss: 0,
         }
     }
@@ -56,17 +56,22 @@ pub struct OrderManager {
     asks: Vec<OrderSlot>,
     client_to_exchange: HashMap<i64, i64>,
     last_client_order_index: i64,
+    /// Time of the current cycle, set by the owner before each one (the simulator runs on the
+    /// exchange's time, not this machine's).
+    pub now: Instant,
 }
 
 impl OrderManager {
     pub fn new(num_levels: usize, amount_tick: f64) -> Self {
+        let now = Instant::now();
         Self {
             num_levels,
             amount_tick,
-            bids: vec![OrderSlot::idle(); num_levels],
-            asks: vec![OrderSlot::idle(); num_levels],
+            bids: vec![OrderSlot::idle(now); num_levels],
+            asks: vec![OrderSlot::idle(now); num_levels],
             client_to_exchange: HashMap::new(),
             last_client_order_index: 0,
+            now,
         }
     }
 
@@ -217,9 +222,10 @@ impl OrderManager {
     // ---- slot mutation (only via events / reconcile) ----
 
     pub fn mark_status(&mut self, side: Side, level: usize, status: SideStatus) {
+        let now = self.now;
         let s = self.slot_mut(side, level);
         s.status = status;
-        s.updated_at = Instant::now();
+        s.updated_at = now;
     }
 
     /// Occupy a slot the MOMENT an op is emitted (before it is signed/sent), so the next
@@ -227,6 +233,7 @@ impl OrderManager {
     /// (Python marks PLACING pre-send). For Create this binds the client id locally with
     /// exchange_id still unknown (collect will skip modify/cancel until reconcile resolves it).
     pub fn mark_pending(&mut self, op: &BatchOp) {
+        let now = self.now;
         let s = self.slot_mut(op.side, op.level);
         match op.action {
             OrderAction::Create => {
@@ -244,22 +251,23 @@ impl OrderManager {
                 s.status = SideStatus::Canceling;
             }
         }
-        s.updated_at = Instant::now();
+        s.updated_at = now;
         s.miss = 0;
     }
 
     fn bind_live(&mut self, side: Side, level: usize, order_id: i64, price: f64, size: f64) {
+        let now = self.now;
         let s = self.slot_mut(side, level);
         s.order_id = Some(order_id);
         s.price = Some(price);
         s.size = Some(size);
         s.status = SideStatus::Live;
-        s.updated_at = Instant::now();
+        s.updated_at = now;
         s.miss = 0;
     }
 
     fn clear_live(&mut self, side: Side, level: usize) {
-        *self.slot_mut(side, level) = OrderSlot::idle();
+        *self.slot_mut(side, level) = OrderSlot::idle(self.now);
     }
 
     fn clear_all(&mut self) {
@@ -312,9 +320,10 @@ impl OrderManager {
                 let remaining = self.slot(side, lvl).size.map(|sz| sz - filled_size);
                 match remaining {
                     Some(r) if r > tol => {
+                        let now = self.now;
                         let s = self.slot_mut(side, lvl);
                         s.size = Some(r);
-                        s.updated_at = Instant::now();
+                        s.updated_at = now;
                         s.miss = 0;
                     }
                     // Full fill (or unknown tracked size): the order is gone.
@@ -381,7 +390,7 @@ impl OrderManager {
             for side in [Side::Buy, Side::Sell] {
                 let (id, aged) = {
                     let s = self.slot(side, lvl);
-                    (s.order_id, s.updated_at.elapsed() >= grace)
+                    (s.order_id, self.now.saturating_duration_since(s.updated_at) >= grace)
                 };
                 let id = match id {
                     Some(id) => id,
@@ -486,7 +495,7 @@ impl OrderManager {
         self.slot(side, level).status
     }
     pub fn slot_age(&self, side: Side, level: usize) -> std::time::Duration {
-        self.slot(side, level).updated_at.elapsed()
+        self.now.saturating_duration_since(self.slot(side, level).updated_at)
     }
 }
 

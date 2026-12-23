@@ -24,8 +24,8 @@
 //!   without a fresh 429.
 //!
 //! `std::time::Instant` is the Rust analogue of Python's `time.monotonic()`.
-//! The pure helpers never sleep; only [`RateLimiter::write_slot`] awaits, using
-//! `tokio::time::sleep`.
+//! [`RateLimiter::next_send_at`] is the pure gate, which the simulator calls with the
+//! exchange's time; only [`RateLimiter::write_slot`] awaits.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -383,91 +383,60 @@ impl RateLimiter {
 
     // -- The async gate ------------------------------------------------------
 
-    /// Adaptive rate-limit gate (`_wait_for_write_slot`). Returns `true` if it
-    /// is OK to proceed, `false` to skip this cycle.
+    /// Adaptive rate-limit gate (`_wait_for_write_slot`): when may this batch go out? `None`
+    /// means skip this cycle.
     ///
     /// Four phases, executed in order:
-    /// 1. Global 429 backoff — if within 2 s of expiry, sleep it out; otherwise skip.
+    /// 1. Global 429 backoff — if within 2 s of expiry, wait it out; otherwise skip.
     /// 2. Sliding-window capacity (40 ops / 60 s) — skip if it needs >30 s, else wait.
     /// 3. Minimum send-interval floor (0.1 s normal / 0.5 s cancel-only).
     /// 4. Volume-quota pacing (skipped for cancel-only batches).
-    pub async fn write_slot(&mut self, op_count: usize, cancel_only: bool) -> bool {
-        let now = Instant::now();
+    pub fn next_send_at(&mut self, op_count: usize, cancel_only: bool, now: Instant) -> Option<Instant> {
+        let mut at = now;
 
         // Phase 1: Global 429 backoff.
-        if let Some(until) = self.global_backoff_until {
-            if now < until {
-                let remaining = (until - now).as_secs_f64();
-                if remaining <= BACKOFF_SLEEP_THRESHOLD {
-                    sleep_secs(remaining).await;
-                } else {
-                    return false;
-                }
+        if let Some(until) = self.global_backoff_until.filter(|&u| at < u) {
+            if (until - at).as_secs_f64() > BACKOFF_SLEEP_THRESHOLD {
+                return None;
             }
+            at = until;
         }
 
         // Phase 2: Sliding-window capacity.
-        let avail = self.ops_available_at(Instant::now());
-        if avail < op_count {
-            let wait_time = self.time_until_ops_free_at(op_count, Instant::now());
-            if wait_time > WINDOW_SKIP_THRESHOLD {
-                return false;
-            }
-            if wait_time > 0.0 {
-                sleep_secs(wait_time).await;
-            }
+        let wait = self.time_until_ops_free_at(op_count, at);
+        if wait > WINDOW_SKIP_THRESHOLD {
+            return None;
         }
+        at += Duration::from_secs_f64(wait);
 
-        // Phase 3: Minimum send-interval floor.
-        let floor = if cancel_only {
+        // Phase 3: Minimum send-interval floor. Phase 4: volume-quota pacing stretches it, or
+        // waits for the free 15 s slot when quota is critically low (never for cancels).
+        let interval = if cancel_only {
             RL_CANCEL_MIN_INTERVAL
         } else {
-            self.min_send_interval
-        };
-        let elapsed = self.elapsed_since_last_send(Instant::now());
-        if elapsed < floor {
-            sleep_secs(floor - elapsed).await;
-        }
-
-        // Phase 4: Volume-quota pacing (skip for cancel-only batches).
-        if !cancel_only {
             let mult = self.quota_pace_multiplier();
             if mult.is_infinite() {
-                // Quota critically low — wait for the free 15 s slot.
-                let since_last = self.elapsed_since_last_send(Instant::now());
-                if since_last < RL_FREE_SLOT_INTERVAL {
-                    sleep_secs(RL_FREE_SLOT_INTERVAL - since_last).await;
-                }
-            } else if mult > 1.0 {
-                // Stretch the interval to slow down.
-                let extra = floor * (mult - 1.0);
-                let elapsed2 = self.elapsed_since_last_send(Instant::now());
-                if elapsed2 < floor + extra {
-                    sleep_secs(floor + extra - elapsed2).await;
-                }
+                RL_FREE_SLOT_INTERVAL.max(self.min_send_interval)
+            } else {
+                self.min_send_interval * mult
             }
+        };
+        // Before the first send nothing is throttled.
+        if let Some(last) = self.last_send {
+            at = at.max(last + Duration::from_secs_f64(interval));
         }
-
-        true
+        Some(at)
     }
 
-    /// Seconds since the last recorded send. With no prior send this returns a
-    /// huge value, matching Python's `_last_send_time = 0.0` (far in the past)
-    /// so the very first cycle is never throttled by the interval floors.
-    #[inline]
-    fn elapsed_since_last_send(&self, now: Instant) -> f64 {
-        match self.last_send {
-            Some(t) => (now - t).as_secs_f64(),
-            None => f64::MAX,
+    /// Wait for the slot. Returns `true` if it is OK to proceed, `false` to skip this cycle.
+    pub async fn write_slot(&mut self, op_count: usize, cancel_only: bool) -> bool {
+        match self.next_send_at(op_count, cancel_only, Instant::now()) {
+            Some(at) => {
+                tokio::time::sleep_until(at.into()).await;
+                true
+            }
+            None => false,
         }
-    }
-}
-
-/// Sleep for `secs` seconds via tokio, ignoring non-positive / non-finite values.
-#[inline]
-async fn sleep_secs(secs: f64) {
-    if secs.is_finite() && secs > 0.0 {
-        tokio::time::sleep(Duration::from_secs_f64(secs)).await;
     }
 }
 

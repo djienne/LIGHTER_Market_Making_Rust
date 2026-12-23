@@ -8,10 +8,9 @@
 //! freshest-wins `watch` mailbox. COLD PATH: everything async/IO behind that boundary.
 
 use crate::account::pnl_actor::{PnlActor, PnlEvent, PositionSnapshot};
-use crate::book::local_book::LocalBook;
+use crate::book::feed::{Accept, MarketFeed};
 use crate::config::{Config, Credentials};
 use crate::exec::instance_lock::InstanceLock;
-use crate::exec::order_manager::OrderManager;
 use crate::exec::paced_send::{self, SenderCtx};
 use crate::exec::rate_limit::RateLimiter;
 use crate::lighter::auth::generate_ws_auth_token;
@@ -25,13 +24,9 @@ use crate::lighter::tx_ws::TxWebSocket;
 use crate::lighter::ws::{subscribe_loop, subscribe_loop_authed, SubscribeOptions, WS_URL};
 use crate::risk::RiskController;
 use crate::shared::{Derived, SharedAlpha, SharedBbo, SharedPosition};
-use crate::strategy::quotes::{
-    apply_inventory_exit_bias, apply_quality_spread_multiplier, build_quote_levels,
-    fallback_reduce_only, normalize_live_order_size, spread_factors,
-};
+use crate::strategy::quoter::{QuoteInputs, Quoter};
 use crate::strategy::vol_obi::{VolObiCalculator, VolObiConfig};
 use crate::types::{BatchOp, MarketConfig, OrderAction, OrderEvent};
-use crate::util::dynamic_max_position;
 use anyhow::{Context, Result};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::Mutex as PMutex;
@@ -48,11 +43,6 @@ type ReconcileSwap = Arc<ArcSwapOption<Vec<RemoteOrder>>>;
 type TrackedIds = Arc<ArcSwap<Vec<i64>>>;
 /// Set by shutdown to stop the sender placing new orders before cancel-all.
 type Halt = Arc<AtomicBool>;
-/// Ticker BBO older than this is ignored by the book-sanity cross-check.
-const SANITY_TICKER_FRESH: Duration = Duration::from_secs(5);
-/// Consecutive diverged book ticks before the sanity check forces a fresh snapshot.
-const SANITY_STREAK_TRIP: u32 = 10;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Full hot path against live data, but NO orders sent (safe verification).
@@ -878,39 +868,141 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_position_change_holds_quotes_and_notifies_reconcile() {
+    async fn live_position_change_notifies_reconcile() {
         let notify = Arc::new(Notify::new());
         let mut hot = test_hot_task(Mode::Live, Some(notify.clone()));
-        let now = Instant::now();
-
-        // Hold duration comes from safety.position_change_hold_sec (default 3.0).
-        assert!((hot.position_hold.as_secs_f64() - 3.0).abs() < f64::EPSILON);
-        assert!(!hot.hold_quotes_for_position_reconcile(0.0, now));
-
-        let changed_at = now + Duration::from_millis(1);
-        assert!(hot.hold_quotes_for_position_reconcile(0.00046, changed_at));
-        tokio::time::timeout(Duration::from_millis(10), notify.notified())
-            .await
-            .expect("position change notifies reconcile poller");
-
-        assert!(
-            hot.hold_quotes_for_position_reconcile(0.00046, changed_at + Duration::from_secs(1))
-        );
-        assert!(!hot.hold_quotes_for_position_reconcile(
-            0.00046,
-            changed_at + hot.position_hold + Duration::from_millis(1)
-        ));
-        assert!(hot.position_hold_until.is_none());
+        hot.derived.set_capital(1000.0);
+        for (i, position) in [0.0, 0.00046].into_iter().enumerate() {
+            hot.shared_pos.set(position);
+            let kind = ["subscribed/order_book", "update/order_book"][i];
+            hot.on_message(
+                kind,
+                &format!(
+                    r#"{{"type":"{kind}","order_book":{{"bids":[{{"price":"99.0","size":"1"}}],"asks":[{{"price":"101.0","size":"1"}}],"nonce":{},"begin_nonce":{i}}}}}"#,
+                    i + 1
+                ),
+            );
+            let notified = tokio::time::timeout(Duration::from_millis(10), notify.notified()).await;
+            assert_eq!(notified.is_ok(), i == 1);
+        }
     }
 
-    #[test]
-    fn dry_run_position_change_does_not_hold_quotes() {
-        let mut hot = test_hot_task(Mode::DryRun, None);
-        let now = Instant::now();
+    /// Every order decision of the LIVE hot path over a scripted market, as (count, FNV hash).
+    fn scripted_live_decisions(hold_sec: f64) -> (usize, u64) {
+        let mut cfg = test_config();
+        cfg.trading.vol_obi.step_ns = 1_000_000;
+        cfg.trading.vol_obi.window_steps = 200;
+        cfg.trading.vol_obi.min_warmup_samples = 20;
+        cfg.trading.vol_obi.warmup_seconds = 0.0;
+        cfg.trading.vol_obi.vol_to_half_spread = 0.02;
+        cfg.trading.vol_obi.skew = 1.5;
+        cfg.trading.vol_obi.c1_ticks = 20.0;
+        cfg.safety.position_change_hold_sec = hold_sec;
+        cfg.trading.default_quote_update_threshold_bps = 0.5;
+        let (ops_tx, mut ops_rx) = watch::channel(Vec::<BatchOp>::new());
+        let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+        let alpha = Arc::new(SharedAlpha::new(1));
+        let pos = Arc::new(SharedPosition::new());
+        let derived = Arc::new(Derived::new());
+        let mut hot = HotTask::new(
+            test_market(),
+            &cfg,
+            cfg.trading.base_amount,
+            alpha.clone(),
+            pos.clone(),
+            derived.clone(),
+            ops_tx,
+            evt_rx,
+            Arc::new(ArcSwapOption::empty()),
+            Arc::new(ArcSwap::from_pointee(Vec::new())),
+            None,
+            Mode::Live,
+        );
+        hot.quoter.started = Some(Instant::now());
+        derived.set_capital(1000.0);
+        pos.set(0.0);
 
-        assert!(!hot.hold_quotes_for_position_reconcile(0.0, now));
-        assert!(!hot.hold_quotes_for_position_reconcile(0.00046, now + Duration::from_millis(1)));
-        assert!(hot.position_hold_until.is_none());
+        let mut rng = 12345u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let (mut mid, mut count, mut hash) = (50_000.0f64, 0usize, 0xcbf29ce484222325u64);
+        let (mut last_bid, mut last_ask) = (0.0f64, 0.0f64);
+        for i in 0..400u32 {
+            std::thread::sleep(Duration::from_millis(2)); // one volatility sample per message
+            mid = ((mid + (next() - 0.5) * 12.0) * 10.0).round() / 10.0;
+            let (b, a) = (mid - 0.5, mid + 0.5);
+            let level = |p: f64, s: f64| format!(r#"{{"price":"{p:.1}","size":"{s:.5}"}}"#);
+            let mut bids = vec![level(b, 0.1 + next())];
+            let mut asks = vec![level(a, 0.1 + next())];
+            if i > 0 && last_bid != b {
+                bids.push(level(last_bid, 0.0));
+            }
+            if i > 0 && last_ask != a {
+                asks.push(level(last_ask, 0.0));
+            }
+            (last_bid, last_ask) = (b, a);
+            let kind = if i == 0 { "subscribed/order_book" } else { "update/order_book" };
+            let raw = format!(
+                r#"{{"type":"{kind}","offset":{},"order_book":{{"bids":[{}],"asks":[{}],"nonce":{},"begin_nonce":{i}}}}}"#,
+                i + 1,
+                bids.join(","),
+                asks.join(","),
+                i + 1,
+            );
+            alpha.update(next() * 4.0 - 2.0);
+            derived.set_quota(match i {
+                0..=149 => None,
+                150..=199 => Some(100),
+                200..=249 => Some(20),
+                _ => Some(5000),
+            });
+            match i {
+                100 => pos.set(0.004),
+                180 => pos.set(-0.012),
+                230 => pos.set(0.045), // above the position limit
+                300 => pos.set(0.0),
+                340 => derived.set_capital(0.0), // gate trips: cancel-only
+                360 => derived.set_capital(800.0),
+                _ => {}
+            }
+            ops_rx.borrow_and_update();
+            hot.on_message(kind, &raw);
+            if !ops_rx.has_changed().unwrap() {
+                continue;
+            }
+            for op in ops_rx.borrow_and_update().clone() {
+                count += 1;
+                let line = format!(
+                    "{i} {} {} {:?} {:.1} {:.5} {}",
+                    op.side, op.level, op.action, op.price, op.size, op.reduce_only
+                );
+                for byte in line.bytes() {
+                    hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
+                }
+                let (side, level, client_order_id) = (op.side, op.level, op.client_order_id);
+                let _ = evt_tx.send(match op.action {
+                    OrderAction::Cancel => OrderEvent::ClearLive { side, level, client_order_id },
+                    _ => OrderEvent::BindLive {
+                        side,
+                        level,
+                        client_order_id,
+                        exchange_id: Some(client_order_id),
+                        price: op.price,
+                        size: op.size,
+                    },
+                });
+            }
+        }
+        (count, hash)
+    }
+
+    /// Recorded on commit 7cb9929, before the decision code was shared with the simulator: a
+    /// refactor must not change one price, size or action of the live bot.
+    #[test]
+    fn live_decisions_match_the_recorded_fingerprint() {
+        assert_eq!([scripted_live_decisions(0.0), scripted_live_decisions(1e6)], [(602, 3142983441689501439), (188, 15481919162408966564)]);
     }
 }
 
@@ -1073,43 +1165,15 @@ fn spawn_live_health_logger(
     });
 }
 
-/// Owned hot-path state + the synchronous decision logic.
+/// Owned hot-path state: the market feed, the quoting decision and the links to the cold tasks.
 struct HotTask {
-    market: MarketConfig,
-    book: LocalBook,
-    calc: VolObiCalculator,
-    om: OrderManager,
-    base_amount: f64,
-    num_levels: usize,
-    factors: Vec<f64>,
+    feed: MarketFeed,
+    quoter: Quoter,
     alpha_stale_ms: u64,
-    fallback_bps: f64,
-    min_loop_interval: f64,
-    adverse_threshold_bps: f64,
-    /// Base requote threshold (bps) from config; widened under quota pressure each cycle
-    /// (Python `_adaptive_threshold_bps`). A modify is suppressed unless the price moves more.
-    quote_threshold_bps: f64,
-    inv_bias: crate::config::InventoryExitBias,
-    /// Per-order size as a fraction of capital (Python `CAPITAL_USAGE_PERCENT`); drives the
-    /// capital-derived dynamic base size in live mode.
-    capital_usage_percent: f64,
-    /// Minimum order value (USD) for quota generation; folds into the size min-quote floor.
-    min_order_value_usd: f64,
-    /// Positions worth less than this (USD) are treated as FLAT for quoting decisions
-    /// (Python `position_value_threshold_usd`; previously dead config).
-    position_dust_usd: f64,
     /// vol_obi step_ns assumption (for the cadence-calibration log).
     step_ns: i64,
     cadence_start: Option<Instant>,
     cadence_count: u64,
-    /// Wall-clock warmup: suppress ALL quoting for this many seconds after start (Python
-    /// `WARMUP_SECONDS`), except a reduce-only exit if already holding inventory.
-    warmup_seconds: f64,
-    /// Set on the first book tick; the warmup window is measured from here.
-    loop_start: Option<Instant>,
-    /// Set true by the market-data WS `on_disconnect`; the next tick discards the stale book +
-    /// vol/OBI state (Python resets the calc on DISCONNECT, not on in-connection snapshots).
-    reset_flag: Arc<AtomicBool>,
     shared_alpha: Arc<SharedAlpha>,
     shared_pos: Arc<SharedPosition>,
     derived: Arc<Derived>,
@@ -1118,29 +1182,9 @@ struct HotTask {
     reconcile_swap: ReconcileSwap,
     tracked_ids: TrackedIds,
     reconcile_notify: Option<Arc<Notify>>,
-    leverage: i32,
     mode: Mode,
-    last_quote: Option<Instant>,
-    last_seen_position: Option<f64>,
-    position_hold_until: Option<Instant>,
-    position_hold: Duration,
-    mid: f64,
-    /// Force-reconnect handle for the market-data WS: notified on a nonce gap or sanity
-    /// divergence so the session drops and resubscribes for a fresh snapshot.
-    md_reconnect: Arc<Notify>,
-    /// Set on a detected gap/divergence: deltas are ignored (and quoting suppressed) until
-    /// the next snapshot re-initializes the book — a diverged book must never price quotes.
-    awaiting_resnapshot: bool,
-    /// Per-message level scratch (reused; no per-tick allocation).
-    bid_scratch: Vec<(f64, f64)>,
-    ask_scratch: Vec<(f64, f64)>,
     /// Last published tracked-id set (publish-on-change only).
     last_tracked: Vec<i64>,
-    /// Last Lighter ticker BBO (same market) for the book-sanity cross-check.
-    ticker_bbo: Option<(f64, f64, Instant)>,
-    sanity_streak: u32,
-    /// Divergence threshold (bps) between book mid and ticker mid; <=0 disables the check.
-    sanity_bps: f64,
 }
 
 impl HotTask {
@@ -1159,44 +1203,15 @@ impl HotTask {
         reconcile_notify: Option<Arc<Notify>>,
         mode: Mode,
     ) -> Self {
-        let t = &config.trading;
-        let vo = &t.vol_obi;
-        let cfg = VolObiConfig {
-            window_steps: vo.window_steps,
-            step_ns: vo.step_ns,
-            vol_to_half_spread: vo.vol_to_half_spread,
-            min_half_spread_bps: vo.min_half_spread_bps,
-            c1_ticks: vo.c1_ticks,
-            c1: 0.0,
-            skew: vo.skew,
-            looking_depth: vo.looking_depth,
-            min_warmup_samples: vo.min_warmup_samples,
-        };
-        let num_levels = t.levels_per_side.max(1);
-        let calc = VolObiCalculator::new(&cfg, market.price_tick, derived.max_pos_usd());
+        let vo = &config.trading.vol_obi;
+        let calc = VolObiCalculator::new(&VolObiConfig::from(vo), market.price_tick, derived.max_pos_usd());
         Self {
-            om: OrderManager::new(num_levels, market.amount_tick),
-            factors: spread_factors(t.spread_factor_level1, num_levels),
-            fallback_bps: vo.min_half_spread_bps.max(1.0),
-            min_loop_interval: config.performance.min_loop_interval,
-            adverse_threshold_bps: t.live_quality.adverse_threshold_bps,
-            quote_threshold_bps: t.default_quote_update_threshold_bps,
-            inv_bias: t.inventory_exit_bias.clone(),
-            capital_usage_percent: t.capital_usage_percent,
-            min_order_value_usd: t.min_order_value_usd,
-            position_dust_usd: t.position_value_threshold_usd.max(0.0),
+            feed: MarketFeed::new(calc, config.safety.book_sanity_divergence_bps),
+            quoter: Quoter::new(market, config, base_amount, mode == Mode::Live),
+            alpha_stale_ms: (config.trading.alpha.stale_seconds * 1000.0) as u64,
             step_ns: vo.step_ns.max(1),
             cadence_start: None,
             cadence_count: 0,
-            warmup_seconds: vo.warmup_seconds,
-            loop_start: None,
-            reset_flag: Arc::new(AtomicBool::new(false)),
-            alpha_stale_ms: (t.alpha.stale_seconds * 1000.0) as u64,
-            market,
-            book: LocalBook::new(),
-            calc,
-            base_amount,
-            num_levels,
             shared_alpha,
             shared_pos,
             derived,
@@ -1205,121 +1220,23 @@ impl HotTask {
             reconcile_swap,
             tracked_ids,
             reconcile_notify,
-            leverage: t.leverage,
             mode,
-            last_quote: None,
-            last_seen_position: None,
-            position_hold_until: None,
-            // Post-fill settle window (Modify/Cancel suppression). Ids now resolve via the
-            // account_orders WS + Fill events rather than only the 3s REST poll, so this can
-            // be short (config; was a hardcoded >=10s full-ladder freeze).
-            position_hold: Duration::from_secs_f64(config.safety.position_change_hold_sec.max(0.0)),
-            mid: 0.0,
-            md_reconnect: Arc::new(Notify::new()),
-            awaiting_resnapshot: false,
-            bid_scratch: Vec::with_capacity(256),
-            ask_scratch: Vec::with_capacity(256),
             last_tracked: Vec::new(),
-            ticker_bbo: None,
-            sanity_streak: 0,
-            sanity_bps: config.safety.book_sanity_divergence_bps,
         }
-    }
-
-    /// Book can no longer be trusted (nonce gap / sanity divergence): stop quoting, drop any
-    /// pending unsent batch, and force the WS session to reconnect for a fresh snapshot.
-    fn request_resnapshot(&mut self) {
-        self.awaiting_resnapshot = true;
-        self.sanity_streak = 0;
-        self.md_reconnect.notify_one();
-        let _ = self.ops_tx.send(Vec::new());
-    }
-
-    /// True when the local book mid has diverged from the (fresh) ticker mid beyond the
-    /// configured threshold for several consecutive ticks — a symptom of a corrupted book
-    /// that nonce checking cannot catch (e.g. a bad snapshot).
-    fn book_sanity_diverged(&mut self, mid: f64) -> bool {
-        if self.sanity_bps <= 0.0 {
-            return false;
-        }
-        let Some((b, a, at)) = self.ticker_bbo else {
-            return false;
-        };
-        if at.elapsed() > SANITY_TICKER_FRESH {
-            return false;
-        }
-        let tmid = (b + a) * 0.5;
-        if tmid <= 0.0 {
-            return false;
-        }
-        let dev_bps = ((mid - tmid).abs() / tmid) * 10_000.0;
-        if dev_bps > self.sanity_bps {
-            self.sanity_streak += 1;
-            if self.sanity_streak >= SANITY_STREAK_TRIP {
-                tracing::warn!(
-                    "book sanity: mid {:.4} vs ticker {:.4} diverged {:.1}bps for {} ticks -> fresh snapshot",
-                    mid,
-                    tmid,
-                    dev_bps,
-                    self.sanity_streak
-                );
-                return true;
-            }
-        } else {
-            self.sanity_streak = 0;
-        }
-        false
-    }
-
-    fn hold_quotes_for_position_reconcile(&mut self, position: f64, now: Instant) -> bool {
-        if self.mode != Mode::Live {
-            return false;
-        }
-        if let Some(prev) = self.last_seen_position {
-            if (position - prev).abs() >= crate::strategy::quotes::EPSILON {
-                let until = now + self.position_hold;
-                self.position_hold_until = Some(until);
-                if let Some(notify) = &self.reconcile_notify {
-                    notify.notify_one();
-                }
-                tracing::warn!(
-                    "position changed {:.8} -> {:.8}; holding modify/cancel ops for {:.2}s pending reconcile (creates keep flowing)",
-                    prev,
-                    position,
-                    self.position_hold.as_secs_f64()
-                );
-            }
-        }
-        self.last_seen_position = Some(position);
-        if let Some(until) = self.position_hold_until {
-            if now < until {
-                return true;
-            }
-            self.position_hold_until = None;
-        }
-        false
     }
 
     async fn run(mut self, config: Config, market: MarketConfig) {
-        let channels = vec![
-            format!("order_book/{}", market.market_id),
-            format!("ticker/{}", market.market_id),
-        ];
-        let mut opts = SubscribeOptions::new("market-data", channels);
-        opts.recv_timeout = config.websocket.recv_timeout;
-        opts.reconnect_base = config.websocket.reconnect_base_delay;
-        opts.reconnect_max = config.websocket.reconnect_max_delay;
-        opts.ping_interval = config.websocket.ping_interval;
+        let opts = market_data_options(&config, &market, &["order_book", "ticker"]);
 
         // Start the wall-clock warmup window now (Python `_loop_start_time` at loop start).
-        self.loop_start = Some(Instant::now());
+        self.quoter.started = Some(Instant::now());
         // on_disconnect flag (set from a separate closure that cannot borrow `self`): the next
         // tick discards stale book + vol/OBI state. Mirrors Python resetting the calc on DISCONNECT.
-        let reset_flag = self.reset_flag.clone();
+        let reset_flag = self.feed.reset_flag.clone();
 
         // The subscribe callback IS the synchronous hot path. The reconnect Notify lets the
         // hot path force a fresh snapshot on nonce gaps / sanity divergence (1.2/1.3).
-        let md_reconnect = self.md_reconnect.clone();
+        let md_reconnect = self.feed.reconnect.clone();
         subscribe_loop(
             opts,
             Some(md_reconnect),
@@ -1338,91 +1255,21 @@ impl HotTask {
                 self.on_orderbook(msg);
             }
         } else if mtype.contains("ticker") {
-            // Same-market BBO, kept for the book-sanity cross-check.
             if let Ok(msg) = serde_json::from_str::<TickerMsg>(raw) {
-                if let (Some(b), Some(a)) = (msg.best_bid(), msg.best_ask()) {
-                    if b > 0.0 && a > b {
-                        self.ticker_bbo = Some((b, a, Instant::now()));
-                    }
-                }
+                self.feed.on_ticker(&msg);
             }
         }
     }
 
     fn on_orderbook(&mut self, msg: OrderBookMsg) {
-        // WS reconnected since the last tick — discard stale book + vol/OBI state so the upcoming
-        // snapshot is treated as a fresh (re)initialization (Python resets the calc on DISCONNECT).
-        if self.reset_flag.swap(false, Ordering::SeqCst) {
-            self.book = LocalBook::new();
-            self.calc.reset();
-            self.awaiting_resnapshot = false;
-            self.sanity_streak = 0;
-        }
-
-        let offset = msg.effective_offset();
-        let is_snapshot = msg.is_snapshot();
-        if is_snapshot {
-            // A fresh snapshot re-initializes a diverged book.
-            self.awaiting_resnapshot = false;
-        } else {
-            // Book flagged diverged: ignore deltas until the reconnect delivers a snapshot.
-            if self.awaiting_resnapshot {
+        match self.feed.accept(&msg) {
+            Accept::Apply => self.feed.apply(&msg),
+            Accept::Ignore => return,
+            Accept::Gap => {
+                // Stop quoting: drop any pending unsent batch.
+                let _ = self.ops_tx.send(Vec::new());
                 return;
             }
-            // Offset stale-guard (secondary; offsets are NOT contiguous per Lighter docs).
-            if let (Some(off), Some(last)) = (offset, self.book.last_offset) {
-                if self.book.initialized && off <= last {
-                    return; // stale/out-of-order delta
-                }
-            }
-            // Nonce continuity — the AUTHORITATIVE gap check (docs: current update's
-            // begin_nonce must equal the previous update's nonce). A gap means missed
-            // updates: the book is silently diverged and must be re-snapshotted.
-            if self.book.initialized {
-                if let (Some(bn), Some(last)) = (msg.effective_begin_nonce(), self.book.last_nonce)
-                {
-                    if bn != last {
-                        tracing::warn!(
-                            "order_book nonce gap: begin_nonce={bn} != last nonce={last} -> fresh snapshot"
-                        );
-                        self.request_resnapshot();
-                        return;
-                    }
-                }
-            }
-        }
-        // Reused scratch buffers: levels are already f64 (parsed at deserialize time); this
-        // copy is allocation-free in steady state (capacity retained across messages).
-        self.bid_scratch.clear();
-        self.bid_scratch
-            .extend(msg.order_book.bids.iter().map(|l| (l.price, l.size)));
-        self.ask_scratch.clear();
-        self.ask_scratch
-            .extend(msg.order_book.asks.iter().map(|l| (l.price, l.size)));
-        // Reset the vol/OBI calc ONLY on the FIRST snapshot of a connection (book not yet
-        // initialized) — NOT on in-connection server snapshot refreshes, which would wipe the
-        // accumulated volatility/OBI windows and re-trigger warmup (codex/audit: Python preserves
-        // calc state across in-connection snapshots and resets only on disconnect, handled above).
-        if is_snapshot || !self.book.initialized {
-            let was_initialized = self.book.initialized;
-            let (mut bids, mut asks) = (
-                std::mem::take(&mut self.bid_scratch),
-                std::mem::take(&mut self.ask_scratch),
-            );
-            self.book.apply_snapshot_scratch(&mut bids, &mut asks);
-            self.bid_scratch = bids;
-            self.ask_scratch = asks;
-            if !was_initialized {
-                self.calc.reset();
-            }
-        } else {
-            self.book.apply_delta(&self.bid_scratch, &self.ask_scratch);
-        }
-        if let Some(off) = offset {
-            self.book.last_offset = Some(off);
-        }
-        if let Some(n) = msg.effective_nonce() {
-            self.book.last_nonce = Some(n);
         }
 
         // Stamp market-data freshness (read by the sender as a WS-health proxy for pause
@@ -1430,34 +1277,30 @@ impl HotTask {
         self.derived.set_md_now();
 
         // Hot signal update.
-        if let Some(mid) = self.book.mid() {
-            if self.book_sanity_diverged(mid) {
-                self.request_resnapshot();
+        if let Some(mid) = self.feed.book.mid() {
+            if self.feed.diverged(mid) {
+                let _ = self.ops_tx.send(Vec::new());
                 return;
             }
-            self.mid = mid;
             // Publish the Lighter mid for the PnL actor (same-venue MTM; no Binance basis).
             self.derived.set_mid(mid);
             // ms-resolution wall clock is plenty for the 100ms sampling step.
-            let now_ns = crate::shared::now_ms() as i64 * 1_000_000;
-            self.calc
-                .on_book_update(now_ns, mid, &self.book.bids, &self.book.asks);
-            self.maybe_quote();
+            self.feed.sample(crate::shared::now_ms() as i64 * 1_000_000, mid);
+            self.maybe_quote(mid);
         }
     }
 
-    fn maybe_quote(&mut self) {
+    fn maybe_quote(&mut self, mid: f64) {
+        let now = Instant::now();
         // Drain inbound order events (lossless) + the latest reconcile snapshot EVERY tick,
         // before the quote throttle, so order state never lags by min_loop_interval.
+        self.quoter.om.now = now;
         while let Ok(evt) = self.evt_rx.try_recv() {
-            self.om.apply_event(evt);
+            self.quoter.om.apply_event(evt);
         }
         if let Some(orders) = self.reconcile_swap.swap(None) {
-            self.om.process_reconcile(&orders);
+            self.quoter.om.process_reconcile(&orders);
         }
-
-        // Throttle the (heavier) quote+collect step to min_loop_interval.
-        let now = Instant::now();
 
         // Observed raw book-update rate vs the step_ns sampling clock. Informational only:
         // the vol/OBI windows sample on the step clock (VolObiCalculator cadence gate), so a
@@ -1482,223 +1325,92 @@ impl HotTask {
             }
         }
 
-        if let Some(t) = self.last_quote {
-            if now.duration_since(t).as_secs_f64() < self.min_loop_interval {
-                return;
-            }
+        if !self.quoter.due(now) {
+            return;
         }
-        self.last_quote = Some(now);
 
         // Inject Binance alpha override (lock-free read).
         let ov = self.shared_alpha.usable_alpha(self.alpha_stale_ms);
-        self.calc.set_alpha_override(ov);
+        self.feed.calc.set_alpha_override(ov);
 
-        // Live feed-readiness gate (codex #7): never quote before capital + position snapshots
-        // have arrived, so we never quote (or decide reduce-only) on a stale/zero position. This
-        // runs BEFORE the warmup/warmed checks so the reduce-only-during-warmup bypass below has a
-        // trustworthy position. If the gate trips MID-RUN (capital exhausted / position feed
-        // lost) with a ladder resting, pull it — cancel-only batches pass the sender even while
-        // trading is paused; a stale frozen ladder must never keep resting.
-        if self.mode == Mode::Live
-            && (self.derived.capital() <= 0.0 || self.shared_pos.age_ms() == u64::MAX)
-        {
-            let cancels = self.om.collect_cancel_ops();
-            for op in &cancels {
-                self.om.mark_pending(op);
-            }
-            let _ = self.ops_tx.send(cancels);
-            return;
-        }
-        let mid = self.mid;
-        let position_raw = self.shared_pos.get();
-        // Dust positions (value below the config threshold) are treated as FLAT for all
-        // quoting decisions — reduce-only flags, fallback exits, side suppression (Python
-        // `position_value_threshold_usd`; previously dead config).
-        let position = if position_raw.abs() * mid < self.position_dust_usd {
-            0.0
-        } else {
-            position_raw
-        };
-        let capital = self.derived.capital();
-        let tick = self.market.price_tick;
-        // Post-fill settle window: suppress Modify/Cancel ops (their exchange ids are
-        // unverified until fills/reconcile land) but KEEP quoting — Creates still flow, so a
-        // just-filled level re-quotes immediately instead of freezing the whole ladder.
-        // Detection uses the RAW position so every real change arms the window.
-        let hold_mutations = self.hold_quotes_for_position_reconcile(position_raw, now);
-
-        // Capital-derived dynamic order size (Python `calculate_dynamic_base_amount`): a fixed
-        // fraction of capital * leverage / mid, normalized to exchange minimums. Falls back to the
-        // static seed when capital is unknown (dry-run). `capital_usage_percent` was dead config.
-        let order_size = if capital > 0.0 {
-            let raw = capital * self.capital_usage_percent * (self.leverage as f64) / mid;
-            let min_quote = self.market.min_quote_amount.max(self.min_order_value_usd);
-            normalize_live_order_size(
-                raw,
+        let decision = self.quoter.decide(
+            &self.feed.calc,
+            &QuoteInputs {
+                now,
+                now_ns: crate::shared::now_ms() as i64 * 1_000_000,
                 mid,
-                self.market.amount_tick,
-                self.market.min_base_amount,
-                min_quote,
-            )
-        } else {
-            self.base_amount
-        };
-
-        // Position limit from live capital + the ACTUAL (dynamic) order size (margin reserved for
-        // the resting ladder scales with the real clip size).
-        let max_pos_usd = if capital > 0.0 {
-            let mp = dynamic_max_position(
-                mid,
-                capital,
-                self.leverage,
-                order_size,
-                self.num_levels as i32,
-            );
-            self.derived.set_max_pos_usd(mp);
-            mp
-        } else {
-            self.derived.max_pos_usd()
-        };
-        self.calc.set_max_position_dollar(max_pos_usd);
-
-        let now_ns = crate::shared::now_ms() as i64 * 1_000_000;
-        // Requote threshold: config base, widened under quota pressure (Python _adaptive_threshold_bps).
-        // A resting order is only modified when the price moves more than this — sub-threshold ticks
-        // are skipped (matches the Python; conserves quota, which is why it scales with quota).
-        let threshold_bps = crate::exec::rate_limit::quota_adaptive_threshold_bps(
-            self.quote_threshold_bps,
-            self.derived.quota(),
+                position: self.shared_pos.get(),
+                position_known: self.shared_pos.age_ms() != u64::MAX,
+                capital: self.derived.capital(),
+                quota: self.derived.quota(),
+                fallback_max_pos_usd: self.derived.max_pos_usd(),
+            },
         );
-
-        // NOT READY for normal quoting if EITHER the count-based vol/OBI warmup is incomplete
-        // (`!calc.warmed_up()`) OR we are inside the MANDATORY wall-clock warmup window (Python
-        // `WARMUP_SECONDS`, live only). In both cases we suppress normal quotes but STILL emit a
-        // passive reduce-only exit if we hold inventory (Python: reduce-only bypass works even
-        // before the calc is warmed, since the exit is a fixed-bps fallback that needs no vol/OBI).
-        // Dry-run has no wall-clock warmup so it stays a fast verification tool.
-        let in_wallclock_warmup = self.mode == Mode::Live
-            && self
-                .loop_start
-                .map(|s| s.elapsed().as_secs_f64() < self.warmup_seconds)
-                .unwrap_or(true);
-        let not_ready = !self.calc.warmed_up() || in_wallclock_warmup;
-
-        let (levels, quote_size) = if not_ready {
-            if position.abs() >= crate::strategy::quotes::EPSILON {
-                // Holding inventory while not ready -> quote only a passive reduce-only exit,
-                // sized to the ACTUAL inventory (the exchange clips reduce-only excess anyway;
-                // matching the position avoids the leftover-remainder churn).
-                let exit_size = normalize_live_order_size(
-                    order_size.min(position.abs()),
-                    mid,
-                    self.market.amount_tick,
-                    self.market.min_base_amount,
-                    self.market.min_quote_amount.max(self.min_order_value_usd),
-                );
-                (
-                    fallback_reduce_only(mid, position, tick, self.fallback_bps, self.num_levels),
-                    exit_size,
-                )
-            } else {
-                // Flat and not ready -> no quotes at all.
-                let _ = self.ops_tx.send(Vec::new());
-                return;
-            }
-        } else {
-            let l0 = self.calc.quote(mid, position);
-            let mut lv = build_quote_levels(
-                l0,
-                mid,
-                position,
-                max_pos_usd,
-                tick,
-                self.num_levels,
-                &self.factors,
-                self.fallback_bps,
-            );
-            // Quality multiplier + inventory-exit bias (in place, no Vec churn). The
-            // live-metrics adverse-selection quality loop is NOT used in the Python
-            // production path, so neutral 1.0 / 0.0 is correct parity.
-            apply_quality_spread_multiplier(&mut lv, mid, 1.0, tick);
-            apply_inventory_exit_bias(
-                &mut lv,
-                mid,
-                position,
-                max_pos_usd,
-                0.0,
-                self.adverse_threshold_bps,
-                &self.inv_bias,
-                tick,
-            );
-            (lv, order_size)
-        };
-
-        let ops = self.om.collect_order_operations(
-            &levels,
-            quote_size,
-            position,
-            threshold_bps,
-            now_ns,
-            hold_mutations,
-        );
-
-        // KEYSTONE: occupy slots the instant ops are emitted (before signing/sending) so the
-        // next quote cycle's collect can never duplicate an in-flight order. On send failure
-        // the sender enqueues ClearLive to reset the slot; reconcile clears any that never go live.
-        for op in &ops {
-            self.om.mark_pending(op);
+        if let Some(max_pos_usd) = decision.max_pos_usd {
+            self.derived.set_max_pos_usd(max_pos_usd);
         }
+        if decision.position_changed {
+            if let Some(notify) = &self.reconcile_notify {
+                notify.notify_one();
+            }
+            tracing::warn!(
+                "position changed to {:.8}; holding modify/cancel ops pending reconcile (creates keep flowing)",
+                self.shared_pos.get()
+            );
+        }
+
         // Publish tracked client-ids for the reconcile poller's orphan check (on change only —
         // steady-state cycles skip the Vec + Arc allocation).
-        if !self.om.tracked_ids_equal(&self.last_tracked) {
-            let tracked = self.om.tracked_client_ids();
+        if !self.quoter.om.tracked_ids_equal(&self.last_tracked) {
+            let tracked = self.quoter.om.tracked_client_ids();
             self.tracked_ids.store(Arc::new(tracked.clone()));
             self.last_tracked = tracked;
         }
 
-        match self.mode {
-            Mode::DryRun => {
-                // Simulate the sender's optimistic bind with fake exchange ids so dry-run
-                // exercises the modify/cancel flow — previously every slot froze in
-                // `Placing` forever and `ops` decayed to 0 after the first batch.
-                for op in &ops {
-                    match op.action {
-                        OrderAction::Create | OrderAction::Modify => {
-                            self.om.apply_event(OrderEvent::BindLive {
-                                side: op.side,
-                                level: op.level,
-                                client_order_id: op.client_order_id,
-                                exchange_id: Some(op.exchange_id.unwrap_or(op.client_order_id)),
-                                price: op.price,
-                                size: op.size,
-                            });
-                        }
-                        OrderAction::Cancel => {
-                            self.om.apply_event(OrderEvent::ClearLive {
-                                side: op.side,
-                                level: op.level,
-                                client_order_id: op.client_order_id,
-                            });
-                        }
-                    }
-                }
-                if let Some((b, a)) = levels.first().copied() {
-                    tracing::info!(
-                        "DRY-RUN vol={:.6} alpha={:.4} mid={:.4} L0_bid={:?} L0_ask={:?} ops={}",
-                        self.calc.volatility(),
-                        self.calc.alpha(),
-                        mid,
-                        b,
-                        a,
-                        ops.len()
-                    );
-                }
+        if self.mode == Mode::Live {
+            if let Some(batch) = decision.batch {
+                let _ = self.ops_tx.send(batch);
             }
-            Mode::Live => {
-                if !ops.is_empty() {
-                    let _ = self.ops_tx.send(ops);
-                }
-            }
+            return;
+        }
+        // Dry run: simulate the sender's optimistic bind with fake exchange ids so it
+        // exercises the modify/cancel flow.
+        let ops = decision.batch.unwrap_or_default();
+        for op in &ops {
+            let (side, level, client_order_id) = (op.side, op.level, op.client_order_id);
+            self.quoter.om.apply_event(match op.action {
+                OrderAction::Create | OrderAction::Modify => OrderEvent::BindLive {
+                    side,
+                    level,
+                    client_order_id,
+                    exchange_id: Some(op.exchange_id.unwrap_or(client_order_id)),
+                    price: op.price,
+                    size: op.size,
+                },
+                OrderAction::Cancel => OrderEvent::ClearLive { side, level, client_order_id },
+            });
+        }
+        if let Some((b, a)) = decision.l0 {
+            tracing::info!(
+                "DRY-RUN vol={:.6} alpha={:.4} mid={:.4} L0_bid={:?} L0_ask={:?} ops={}",
+                self.feed.calc.volatility(),
+                self.feed.calc.alpha(),
+                mid,
+                b,
+                a,
+                ops.len()
+            );
         }
     }
+}
+
+/// Subscription options for the public channels of one market.
+pub(crate) fn market_data_options(config: &Config, market: &MarketConfig, channels: &[&str]) -> SubscribeOptions {
+    let channels = channels.iter().map(|c| format!("{c}/{}", market.market_id)).collect();
+    let mut opts = SubscribeOptions::new("market-data", channels);
+    opts.recv_timeout = config.websocket.recv_timeout;
+    opts.reconnect_base = config.websocket.reconnect_base_delay;
+    opts.reconnect_max = config.websocket.reconnect_max_delay;
+    opts.ping_interval = config.websocket.ping_interval;
+    opts
 }
